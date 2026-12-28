@@ -490,8 +490,24 @@ def _resolve_public_ip():
     return None
 
 
+def _proxy_hop_count() -> int:
+    """Return the configured proxy hop count, defaulting to 1 on bad values."""
+    try:
+        hop_count = int(getattr(config, "PROXY_HOP_COUNT", 1))
+    except (TypeError, ValueError):
+        return 1
+    return hop_count if hop_count >= 1 else 1
+
+
 def get_client_ip():
-    """Return the client IP, honoring proxy headers only when TRUST_PROXY_HEADERS is enabled."""
+    """Return the client IP, honoring proxy headers only when TRUST_PROXY_HEADERS is enabled.
+
+    Even when proxy headers are trusted, the selected value must parse as a
+    real IP address. A malformed X-Forwarded-For hop or X-Real-IP, or a
+    forwarded chain shorter than PROXY_HOP_COUNT (which would otherwise
+    expose the leftmost, most spoofable entry), falls back to
+    ``request.remote_addr``.
+    """
     if getattr(config, "TRUST_PROXY_HEADERS", False):
         hops = [
             ip.strip()
@@ -500,13 +516,16 @@ def get_client_ip():
             if ip.strip()
         ]
         if hops:
-            hop_count = max(1, int(getattr(config, "PROXY_HOP_COUNT", 1) or 1))
-            idx = max(0, len(hops) - hop_count)
-            return hops[idx]
+            hop_count = _proxy_hop_count()
+            if len(hops) >= hop_count:
+                selected = _parse_ip_address(hops[len(hops) - hop_count])
+                if selected is not None:
+                    return str(selected)
+            return request.remote_addr or "unknown"
 
-        real_ip = (request.headers.get("X-Real-IP") or "").strip()
-        if real_ip:
-            return real_ip
+        real_ip = _parse_ip_address(request.headers.get("X-Real-IP") or "")
+        if real_ip is not None:
+            return str(real_ip)
 
     return request.remote_addr or "unknown"
 

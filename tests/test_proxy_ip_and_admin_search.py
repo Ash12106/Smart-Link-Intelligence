@@ -2,6 +2,7 @@
 
 import os
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -67,6 +68,125 @@ class TestClientIpProxyTrust(unittest.TestCase):
             ),
         ):
             self.assertEqual(utils.get_client_ip(), "198.51.100.88")
+
+    def test_invalid_forwarded_hop_falls_back_to_remote_addr(self):
+        # A malformed selected hop must not become the client IP, and must
+        # not fall through to X-Real-IP either.
+        with (
+            patch.object(config, "TRUST_PROXY_HEADERS", True),
+            patch.object(config, "PROXY_HOP_COUNT", 1),
+            self.flask_app.test_request_context(
+                "/r/test",
+                headers={
+                    "X-Forwarded-For": "198.51.100.1, not-an-ip",
+                    "X-Real-IP": "198.51.100.88",
+                },
+                environ_base={"REMOTE_ADDR": "192.0.2.10"},
+            ),
+        ):
+            self.assertEqual(utils.get_client_ip(), "192.0.2.10")
+
+        # Only the selected hop is validated; a valid selected hop is used
+        # even when an earlier, unselected entry is malformed.
+        with (
+            patch.object(config, "TRUST_PROXY_HEADERS", True),
+            patch.object(config, "PROXY_HOP_COUNT", 1),
+            self.flask_app.test_request_context(
+                "/r/test",
+                headers={"X-Forwarded-For": "garbage, 203.0.113.50"},
+                environ_base={"REMOTE_ADDR": "192.0.2.10"},
+            ),
+        ):
+            self.assertEqual(utils.get_client_ip(), "203.0.113.50")
+
+    def test_invalid_real_ip_falls_back_to_remote_addr(self):
+        for bad_value in ("unknown", "999.999.999.999", "example.com"):
+            with self.subTest(x_real_ip=bad_value):
+                with (
+                    patch.object(config, "TRUST_PROXY_HEADERS", True),
+                    self.flask_app.test_request_context(
+                        "/r/test",
+                        headers={"X-Real-IP": bad_value},
+                        environ_base={"REMOTE_ADDR": "192.0.2.10"},
+                    ),
+                ):
+                    self.assertEqual(utils.get_client_ip(), "192.0.2.10")
+
+    def test_short_forwarded_chain_falls_back_to_remote_addr(self):
+        # Chain shorter than the configured hop count: the leftmost entry is
+        # the most spoofable, so fall back instead of returning it.
+        with (
+            patch.object(config, "TRUST_PROXY_HEADERS", True),
+            patch.object(config, "PROXY_HOP_COUNT", 3),
+            self.flask_app.test_request_context(
+                "/r/test",
+                headers={
+                    "X-Forwarded-For": "203.0.113.7, 10.0.0.2",
+                    "X-Real-IP": "198.51.100.88",
+                },
+                environ_base={"REMOTE_ADDR": "192.0.2.10"},
+            ),
+        ):
+            self.assertEqual(utils.get_client_ip(), "192.0.2.10")
+
+    def test_valid_ipv6_proxy_headers_are_normalized(self):
+        with (
+            patch.object(config, "TRUST_PROXY_HEADERS", True),
+            patch.object(config, "PROXY_HOP_COUNT", 1),
+            self.flask_app.test_request_context(
+                "/r/test",
+                headers={"X-Forwarded-For": "2001:0db8:0000:0000:0000:0000:0000:0001"},
+                environ_base={"REMOTE_ADDR": "192.0.2.10"},
+            ),
+        ):
+            self.assertEqual(utils.get_client_ip(), "2001:db8::1")
+
+        with (
+            patch.object(config, "TRUST_PROXY_HEADERS", True),
+            self.flask_app.test_request_context(
+                "/r/test",
+                headers={"X-Real-IP": "2001:0db8:0000:0000:0000:0000:0000:0002"},
+                environ_base={"REMOTE_ADDR": "192.0.2.10"},
+            ),
+        ):
+            self.assertEqual(utils.get_client_ip(), "2001:db8::2")
+
+    def test_malformed_hop_count_config_defaults_to_one(self):
+        with (
+            patch.object(config, "TRUST_PROXY_HEADERS", True),
+            patch.object(config, "PROXY_HOP_COUNT", "bogus"),
+            self.flask_app.test_request_context(
+                "/r/test",
+                headers={"X-Forwarded-For": "198.51.100.1, 203.0.113.50"},
+                environ_base={"REMOTE_ADDR": "192.0.2.10"},
+            ),
+        ):
+            self.assertEqual(utils.get_client_ip(), "203.0.113.50")
+
+
+class TestProxyHopCountParsing(unittest.TestCase):
+    def test_env_positive_int_falls_back_on_bad_values(self):
+        for bad_value in ("bogus", "", "  ", "0", "-3", "1.5"):
+            with self.subTest(value=bad_value):
+                with patch.dict(os.environ, {"PROXY_HOP_COUNT": bad_value}):
+                    self.assertEqual(config._env_positive_int("PROXY_HOP_COUNT", 1), 1)
+
+        with patch.dict(os.environ, {"PROXY_HOP_COUNT": " 3 "}):
+            self.assertEqual(config._env_positive_int("PROXY_HOP_COUNT", 1), 3)
+
+    def test_config_import_survives_malformed_hop_count(self):
+        repo_root = os.path.join(os.path.dirname(__file__), "..")
+        env = dict(os.environ, PROXY_HOP_COUNT="not-a-number")
+        result = subprocess.run(
+            [sys.executable, "-c", "import config; print(config.PROXY_HOP_COUNT)"],
+            cwd=repo_root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "1")
 
 
 class TestAdminSearchLikeEscaping(unittest.TestCase):

@@ -20,10 +20,26 @@ def _env_flag(name: str, default: bool = False) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _env_positive_int(name: str, default: int = 1) -> int:
+    """Parse a positive integer environment setting, falling back on bad input.
+
+    A malformed value (non-numeric, empty, zero, or negative) must not crash
+    the app at import time; it falls back to *default* instead.
+    """
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw.strip())
+    except (AttributeError, TypeError, ValueError):
+        return default
+    return value if value >= 1 else default
+
+
 # Proxy Configuration
 # Proxy headers (X-Forwarded-For / X-Real-IP) are untrusted unless explicitly enabled.
 TRUST_PROXY_HEADERS = _env_flag("TRUST_PROXY_HEADERS", False)
-PROXY_HOP_COUNT = max(1, int(os.environ.get("PROXY_HOP_COUNT", "1") or "1"))
+PROXY_HOP_COUNT = _env_positive_int("PROXY_HOP_COUNT", 1)
 
 # Database Configuration
 # Override with the SMARTLINK_DB environment variable (e.g. in .env); defaults to
